@@ -295,6 +295,16 @@ button {
   border: 1px solid var(--currency-tabs-border);
 }
 
+.segmented--block {
+  display: flex;
+  width: 100%;
+}
+
+.segmented--block .segmented__btn {
+  min-height: 2.5rem;
+  font-size: 0.9rem;
+}
+
 .segmented__btn {
   flex: 1 1 0;
   display: inline-flex;

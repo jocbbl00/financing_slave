@@ -333,6 +333,19 @@ const twCodeKey = (ticker) => {
   return /^\d{1,3}$/.test(s) ? s.padStart(4, '0') : s;
 };
 
+const STOCK_MARKETS = [
+  { key: 'NTD Stock', label: 'Taiwan 台股' },
+  { key: 'USD Stock', label: 'US 美股' },
+];
+
+/** TW codes start with a digit (2330, 00687B); US tickers start with a letter. */
+const marketForTicker = (ticker, current) => {
+  const s = String(ticker).trim();
+  if (/^\d/.test(s)) return 'NTD Stock';
+  if (/^[A-Za-z]/.test(s)) return 'USD Stock';
+  return current;
+};
+
 const fallbackStockName = (ticker) => TICKER_NAMES[ticker] || twStockNames[twCodeKey(ticker)] || '';
 
 const tickerLabel = (ticker) => {
@@ -423,7 +436,7 @@ export default function App() {
   
   const [formData, setFormData] = useState({
     date: new Date().toISOString().split('T')[0],
-    category: '',
+    category: 'NTD Stock',
     ticker: '',
     stockName: '',
     amount: '',
@@ -438,6 +451,7 @@ export default function App() {
   const autoFilledStockName = useRef('');
   const [cashEdits, setCashEdits] = useState({});
   const [isSaving, setIsSaving] = useState(false);
+  const [addError, setAddError] = useState('');
   const [newsTick, setNewsTick] = useState(() => Date.now());
   const refreshDay = getEtRotationDayNumber(new Date(newsTick));
   const [newsRetry, setNewsRetry] = useState(0);
@@ -502,6 +516,17 @@ export default function App() {
   const isUsdStockCat = addFormCategory === 'USD Stock';
   const isTwStockCat = addFormCategory === 'NTD Stock' || addFormCategory === 'NTD Preferred';
   const twLookupCode = isModalOpen && isTwStockCat ? formData.ticker.trim().toUpperCase() : '';
+  const tradeTicker = twCodeKey(formData.ticker);
+  const heldPosition = tradeTicker
+    ? portfolioItems.find((p) => p.category === addFormCategory && twCodeKey(p.ticker) === tradeTicker)
+    : null;
+  const heldQty = heldPosition ? Number(heldPosition.qty) || 0 : 0;
+  const tradeQty = Number(formData.amount) || 0;
+  let sellError = '';
+  if (formData.type === 'Sell' && tradeTicker) {
+    if (heldQty <= 0) sellError = `You don't hold any ${tradeTicker} in ${addFormCategory === 'USD Stock' ? 'US' : 'Taiwan'} stocks.`;
+    else if (tradeQty > heldQty) sellError = `You only hold ${heldQty.toLocaleString()} shares of ${tradeTicker}.`;
+  }
 
   useEffect(() => {
     if (!/^[0-9A-Z]{4,6}$/.test(twLookupCode)) {
@@ -669,7 +694,6 @@ export default function App() {
     }
   };
 
-  const existingCategories = [...new Set(portfolio.map(p => p.category))];
 
   const twdPerUsdSafe = fxRates.twdPerUsd > 0 ? fxRates.twdPerUsd : DEFAULT_FX.twdPerUsd;
 
@@ -960,12 +984,22 @@ export default function App() {
     }
   };
 
+  const openTradeModal = () => {
+    setAddError('');
+    setIsModalOpen(true);
+  };
+
   const handleAddAsset = async (e) => {
     e.preventDefault();
+    if (sellError) {
+      setAddError(sellError);
+      return;
+    }
+    setAddError('');
     setIsSaving(true);
     const qty = Number(formData.amount);
     try {
-      await fetch(API_URL, {
+      const res = await fetch(API_URL, {
         method: 'POST',
         body: JSON.stringify({ 
           action: 'update_ledger', 
@@ -978,12 +1012,17 @@ export default function App() {
           displayName: formData.stockName.trim(),
         }),
       });
+      const json = await res.json().catch(() => null);
+      if (json && json.error) {
+        setAddError(json.error);
+        return;
+      }
 
       setIsModalOpen(false);
       autoFilledStockName.current = '';
       setFormData({
         date: new Date().toISOString().split('T')[0],
-        category: '',
+        category: formData.category,
         ticker: '',
         stockName: '',
         amount: '',
@@ -993,6 +1032,7 @@ export default function App() {
       fetchPortfolio();
     } catch (err) {
       console.error('Failed to update asset', err);
+      setAddError('Could not reach the spreadsheet. Please try again.');
     } finally {
       setIsSaving(false);
     }
@@ -1148,7 +1188,7 @@ export default function App() {
               </button>
             ))}
           </div>
-          <button type="button" className="primary-btn topbar__add" onClick={() => setIsModalOpen(true)}>
+          <button type="button" className="primary-btn topbar__add" onClick={openTradeModal}>
             <Icon name="plus" />
             {t.addStock}
           </button>
@@ -1156,7 +1196,7 @@ export default function App() {
       </header>
 
       <div className="quick-actions">
-        <button type="button" className="quick-action quick-action--primary" onClick={() => setIsModalOpen(true)}>
+        <button type="button" className="quick-action quick-action--primary" onClick={openTradeModal}>
           <Icon name="plus" size={20} />
           {t.addStock}
         </button>
@@ -1707,19 +1747,19 @@ export default function App() {
             </div>
             
             <div className="form-group" style={{ marginBottom: '1rem' }}>
-              <label>Category</label>
-              <input 
-                type="text"
-                list="asset-categories"
-                className="form-control" 
-                placeholder="e.g. USD Stock, NTD Stock"
-                value={formData.category}
-                onChange={e => setFormData({...formData, category: e.target.value})}
-                required
-              />
-              <datalist id="asset-categories">
-                {existingCategories.map(cat => <option key={cat} value={cat} />)}
-              </datalist>
+              <label>Market</label>
+              <div className="segmented segmented--block" role="group" aria-label="Market">
+                {STOCK_MARKETS.map((m) => (
+                  <button
+                    key={m.key}
+                    type="button"
+                    className={`segmented__btn${addFormCategory === m.key ? ' segmented__btn--active' : ''}`}
+                    onClick={() => setFormData({ ...formData, category: m.key })}
+                  >
+                    {m.label}
+                  </button>
+                ))}
+              </div>
             </div>
 
             <div className="form-group" style={{ marginBottom: '1rem' }}>
@@ -1741,7 +1781,12 @@ export default function App() {
                       : 'Pick category first (e.g. USD Stock or NTD Stock)'
                 }
                 value={formData.ticker}
-                onChange={e => setFormData({...formData, ticker: e.target.value})}
+                onChange={e => setFormData({
+                  ...formData,
+                  ticker: e.target.value,
+                  category: marketForTicker(e.target.value, formData.category),
+                  stockName: formData.stockName === autoFilledStockName.current ? '' : formData.stockName,
+                })}
                 required
               />
             </div>
@@ -1804,11 +1849,20 @@ export default function App() {
                 min="0"
                 required
               />
+              {tradeTicker && !sellError && (
+                <p style={{ fontSize: '0.75rem', color: 'var(--text-tertiary)', marginTop: '0.35rem', marginBottom: 0 }}>
+                  {heldQty > 0
+                    ? `Currently holding ${heldQty.toLocaleString()} shares` +
+                      (tradeQty > 0 ? ` → ${(formData.type === 'Sell' ? heldQty - tradeQty : heldQty + tradeQty).toLocaleString()} after this trade` : '')
+                    : 'New position'}
+                </p>
+              )}
             </div>
+            {(sellError || addError) && <p className="loan-error">{sellError || addError}</p>}
             <div className="modal-actions">
               <button type="button" className="btn-secondary" onClick={() => setIsModalOpen(false)}>Cancel</button>
-              <button type="submit" className="primary-btn" disabled={isSaving}>
-                {isSaving ? 'Saving...' : 'Add Stock'}
+              <button type="submit" className="primary-btn" disabled={isSaving || !!sellError}>
+                {isSaving ? 'Saving...' : formData.type === 'Sell' ? 'Record Sell' : 'Record Buy'}
               </button>
             </div>
           </form>

@@ -722,13 +722,16 @@ function doPost(e) {
     const unitPrice = Number(price) || 0;
     const nameTrim = displayName != null ? String(displayName).trim() : '';
 
+    if (category !== 'USD Stock' && !isTwStockCategory_(category)) {
+      return jsonOut_({ error: 'Trades must be USD Stock or NTD Stock. Use Edit Cash for cash accounts.' });
+    }
+    if (!ticker || !(Number(qty) > 0)) {
+      return jsonOut_({ error: 'Ticker and a positive quantity are required.' });
+    }
+
     let txSheet = spreadsheet.getSheetByName('Transactions');
     if (!txSheet) txSheet = spreadsheet.insertSheet('Transactions');
     ensureTransactionsSchema_(txSheet);
-    const insertDate = date ? new Date(date) : new Date();
-    const tid = nextTxId_(txSheet);
-    txSheet.appendRow([tid, insertDate, category, ticker, mathQty, type || 'Buy', unitPrice]);
-
     let sheet = spreadsheet.getSheetByName('Portfolio');
     if (!sheet) {
       return ContentService.createTextOutput(JSON.stringify({ error: "Portfolio sheet not found" })).setMimeType(ContentService.MimeType.JSON);
@@ -750,6 +753,14 @@ function doPost(e) {
         }
       }
     }
+
+    if (type === 'Sell' && newQty < 0) {
+      return jsonOut_({ error: 'Cannot sell ' + Math.abs(mathQty) + ' ' + ticker + ': only ' + oldQty + ' held.' });
+    }
+
+    const insertDate = date ? new Date(date) : new Date();
+    const tid = nextTxId_(txSheet);
+    txSheet.appendRow([tid, insertDate, category, ticker, mathQty, type || 'Buy', unitPrice]);
 
     const qLet = columnToLetter_(L.colQty);
     const uLet = columnToLetter_(L.colUsd);
