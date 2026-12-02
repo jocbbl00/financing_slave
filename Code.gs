@@ -66,15 +66,51 @@ function monthlyPaymentNtd_(principal, annualRatePct, termMonths) {
   return P * r * A / (A - 1);
 }
 
+/** Loans sheet width. Col 9 LoanType: 'Installment' (amortized) or 'Pledge' (股票質押: PrincipalNtd is the current balance). */
+var LOAN_COLS_ = 9;
+
+function isPledgeLoan_(row) {
+  return String(row[8] || '').trim().toLowerCase() === 'pledge';
+}
+
+/** Remaining balance for one Loans row: pledge = stored balance; installment = amortization schedule. */
+function loanBalance_(row, asOf) {
+  var principal = Number(row[2]) || 0;
+  var rate = Number(row[3]) || 0;
+  if (isPledgeLoan_(row)) {
+    var bal = Math.max(0, principal);
+    return { balance: bal, paymentsMade: 0, monthly: bal * rate / 100 / 12 };
+  }
+  var term = Number(row[4]) || 0;
+  var start = row[5] instanceof Date ? row[5] : new Date(row[5]);
+  var k = paymentMonthsElapsed_(start, asOf, term);
+  var overrideM = (row[6] !== '' && row[6] != null && !isNaN(Number(row[6]))) ? Number(row[6]) : null;
+  return {
+    balance: remainingBalanceNtd_(principal, rate, term, k),
+    paymentsMade: k,
+    monthly: overrideM != null ? overrideM : monthlyPaymentNtd_(principal, rate, term)
+  };
+}
+
+function readLoanRows_(loansSheet) {
+  var last = loansSheet.getLastRow();
+  if (last < 2) return [];
+  return loansSheet.getRange(2, 1, last - 1, LOAN_COLS_).getValues();
+}
+
 function ensureLoansSheet_(spreadsheet) {
   let sh = spreadsheet.getSheetByName('Loans');
-  if (!sh) {
+  if (sh) {
+    if (!String(sh.getRange(1, 9).getValue()).trim()) {
+      sh.getRange(1, 9).setValue('LoanType').setFontWeight('bold');
+    }
+  } else {
     sh = spreadsheet.insertSheet('Loans');
-    sh.getRange(1, 1, 1, 8).setValues([[
-      'LoanName', 'PortfolioTicker', 'PrincipalNtd', 'AnnualRatePct', 'TermMonths', 'StartDate', 'MonthlyPaymentNtd', 'Notes'
+    sh.getRange(1, 1, 1, LOAN_COLS_).setValues([[
+      'LoanName', 'PortfolioTicker', 'PrincipalNtd', 'AnnualRatePct', 'TermMonths', 'StartDate', 'MonthlyPaymentNtd', 'Notes', 'LoanType'
     ]]);
-    sh.getRange(1, 1, 1, 8).setFontWeight('bold');
-    for (let c = 1; c <= 8; c++) sh.autoResizeColumn(c);
+    sh.getRange(1, 1, 1, LOAN_COLS_).setFontWeight('bold');
+    for (let c = 1; c <= LOAN_COLS_; c++) sh.autoResizeColumn(c);
     // Calibrated: NT$61,705/mo, balance NT$3,677,746 Apr 2026 → ~2.1% APR, P≈NT$12.08M, 240 mo, start 2011-07
     sh.appendRow([
       'NTD Student Loan',
@@ -84,36 +120,29 @@ function ensureLoansSheet_(spreadsheet) {
       240,
       new Date(2011, 6, 1),
       61705,
-      'Reverse-engineered from Apr 2026 snapshot (61,705/mo, 3,677,746 remaining, 20y term)'
+      'Reverse-engineered from Apr 2026 snapshot (61,705/mo, 3,677,746 remaining, 20y term)',
+      'Installment'
     ]);
   }
   return sh;
 }
 
 function readLoansForApi_(loansSheet) {
-  const last = loansSheet.getLastRow();
-  if (last < 2) return [];
-  const rows = loansSheet.getRange(2, 1, last, 8).getValues();
   const asOf = new Date();
-  return rows.filter(function (r) { return r[0] && r[1]; }).map(function (r) {
-    var principal = Number(r[2]) || 0;
-    var rate = Number(r[3]) || 0;
-    var term = Number(r[4]) || 0;
+  return readLoanRows_(loansSheet).filter(function (r) { return r[0] && r[1]; }).map(function (r) {
     var start = r[5] instanceof Date ? r[5] : new Date(r[5]);
-    var overrideM = (r[6] !== '' && r[6] != null && !isNaN(Number(r[6]))) ? Number(r[6]) : null;
-    var k = paymentMonthsElapsed_(start, asOf, term);
-    var bal = remainingBalanceNtd_(principal, rate, term, k);
-    var m = overrideM != null ? overrideM : monthlyPaymentNtd_(principal, rate, term);
+    var b = loanBalance_(r, asOf);
     return {
       loanName: r[0],
       portfolioTicker: r[1],
-      principalNtd: principal,
-      annualRatePct: rate,
-      termMonths: term,
-      startDate: Utilities.formatDate(start, Session.getScriptTimeZone(), 'yyyy-MM-dd'),
-      monthlyPaymentNtd: Math.round(m * 100) / 100,
-      remainingNtd: Math.round(bal * 100) / 100,
-      paymentsApplied: k,
+      loanType: isPledgeLoan_(r) ? 'Pledge' : 'Installment',
+      principalNtd: Number(r[2]) || 0,
+      annualRatePct: Number(r[3]) || 0,
+      termMonths: Number(r[4]) || 0,
+      startDate: isNaN(start.getTime()) ? '' : Utilities.formatDate(start, Session.getScriptTimeZone(), 'yyyy-MM-dd'),
+      monthlyPaymentNtd: Math.round(b.monthly * 100) / 100,
+      remainingNtd: Math.round(b.balance * 100) / 100,
+      paymentsApplied: b.paymentsMade,
       notes: r[7] || ''
     };
   });
@@ -126,21 +155,14 @@ function syncLoansToPortfolio_(spreadsheet) {
   if (!portfolioSheet) return;
   var L = getPortfolioLayout_(portfolioSheet);
   var loansSheet = ensureLoansSheet_(spreadsheet);
-  var last = loansSheet.getLastRow();
-  if (last < 2) return;
-  var data = loansSheet.getRange(2, 1, last, 8).getValues();
+  var data = readLoanRows_(loansSheet);
   var asOf = new Date();
 
   for (var ri = 0; ri < data.length; ri++) {
     var row = data[ri];
     if (!row[0] || !row[1]) continue;
     var ticker = String(row[1]).trim();
-    var principal = Number(row[2]) || 0;
-    var rate = Number(row[3]) || 0;
-    var term = Number(row[4]) || 0;
-    var start = row[5] instanceof Date ? row[5] : new Date(row[5]);
-    var k = paymentMonthsElapsed_(start, asOf, term);
-    var bal = remainingBalanceNtd_(principal, rate, term, k);
+    var bal = loanBalance_(row, asOf).balance;
 
     var pLast = portfolioSheet.getLastRow();
     var found = false;
@@ -186,6 +208,67 @@ function getPortfolioLayout_(sheet) {
     };
   }
   return { colCat: 1, colTick: 2, colName: 3, colQty: 4, colUsd: 5, colNtd: 6, colCost: 7, readWidth: 7, hasName: true };
+}
+
+/** Legacy Portfolio (Qty in col C) gets a DisplayName column inserted at C; Sheets shifts existing formulas. */
+function ensurePortfolioNameColumn_(sheet) {
+  if (!sheet || sheet.getLastRow() < 1) return;
+  if (String(sheet.getRange(1, 3).getValue()).trim() !== 'Qty') return;
+  sheet.insertColumnAfter(2);
+  sheet.getRange(1, 3).setValue('DisplayName').setFontWeight('bold');
+  var costHeader = sheet.getRange(1, 7);
+  if (!String(costHeader.getValue()).trim()) costHeader.setValue('AvgCost (per share)').setFontWeight('bold');
+}
+
+function isTwStockCategory_(category) {
+  return category === 'NTD Stock' || category === 'NTD Preferred';
+}
+
+/** Sheets stores "0050" as the number 50; TW codes are at least 4 characters. */
+function normalizeTicker_(category, ticker) {
+  var s = String(ticker == null ? '' : ticker).trim();
+  if (isTwStockCategory_(category)) {
+    s = s.toUpperCase();
+    if (/^\d{1,3}$/.test(s)) s = ('0000' + s).slice(-4);
+  } else if (category === 'USD Stock') {
+    s = s.toUpperCase();
+  }
+  return s;
+}
+
+var TW_NAME_CACHE_SECONDS_ = 6 * 60 * 60;
+
+/** { code: Chinese name } from a TWSE/TPEx open-data endpoint, cached (CacheService values max 100KB). */
+function fetchTwNameMap_(cacheKey, url, codeField, nameField) {
+  var cache = CacheService.getScriptCache();
+  var hit = cache.get(cacheKey);
+  if (hit) return JSON.parse(hit);
+  var map = {};
+  try {
+    var res = UrlFetchApp.fetch(url, { muteHttpExceptions: true });
+    if (res.getResponseCode() === 200) {
+      JSON.parse(res.getContentText()).forEach(function (r) {
+        var code = String(r[codeField] || '').trim().toUpperCase();
+        if (code) map[code] = String(r[nameField] || '').trim();
+      });
+      if (Object.keys(map).length) cache.put(cacheKey, JSON.stringify(map), TW_NAME_CACHE_SECONDS_);
+    }
+  } catch (e) {}
+  return map;
+}
+
+/** Chinese short name for a listed (TWSE) or OTC (TPEx) code, e.g. 0050 → 元大台灣50. '' if unknown. */
+function lookupTwStockName_(code) {
+  var c = normalizeTicker_('NTD Stock', code);
+  if (!c) return '';
+  var twse = fetchTwNameMap_('twse_names_v1', 'https://openapi.twse.com.tw/v1/exchangeReport/STOCK_DAY_ALL', 'Code', 'Name');
+  if (twse[c]) return twse[c];
+  var tpex = fetchTwNameMap_('tpex_names_v1', 'https://www.tpex.org.tw/openapi/v1/tpex_mainboard_quotes', 'SecuritiesCompanyCode', 'CompanyName');
+  return tpex[c] || '';
+}
+
+function jsonOut_(obj) {
+  return ContentService.createTextOutput(JSON.stringify(obj)).setMimeType(ContentService.MimeType.JSON);
 }
 
 function columnToLetter_(col) {
@@ -263,8 +346,15 @@ function updateAvgCostAfterTrade_(sheet, L, rowIdx, category, type, mathQty, uni
 }
 
 function doGet(e) {
+  const params = (e && e.parameter) || {};
+  if (params.action === 'tw_name') {
+    const code = normalizeTicker_('NTD Stock', params.code);
+    return jsonOut_({ status: 'success', code: code, name: lookupTwStockName_(code) });
+  }
+
   const spreadsheet = SpreadsheetApp.openById(SPREADSHEET_ID_);
   const fxRates = readFxRates_(spreadsheet);
+  ensurePortfolioNameColumn_(spreadsheet.getSheetByName('Portfolio'));
   syncLoansToPortfolio_(spreadsheet);
   const loansSheet = spreadsheet.getSheetByName('Loans');
   const loansApi = loansSheet ? readLoansForApi_(loansSheet) : [];
@@ -282,22 +372,29 @@ function doGet(e) {
       const w = Math.max(L.readWidth, 6);
       const rawData = portfolioSheet.getRange(2, 1, lastRow, w).getValues();
       portfolio = rawData
-        .filter(function (row) { return row[L.colCat - 1] !== ''; })
-        .map(function (row, index) {
+        .map(function (row, index) { return { row: row, r: index + 2 }; })
+        .filter(function (x) { return x.row[L.colCat - 1] !== ''; })
+        .map(function (x) {
+          var row = x.row;
+          var r = x.r;
           var cat = row[L.colCat - 1];
-          var tick = row[L.colTick - 1];
+          var tick = normalizeTicker_(cat, row[L.colTick - 1]);
           var disp = L.colName ? row[L.colName - 1] : '';
           var qty = row[L.colQty - 1];
           var usd = row[L.colUsd - 1];
           var ntd = row[L.colNtd - 1];
           var costCell = L.colCost ? row[L.colCost - 1] : '';
-          var isStock = cat === 'USD Stock' || cat === 'NTD Stock' || cat === 'NTD Preferred';
+          var isStock = cat === 'USD Stock' || isTwStockCategory_(cat);
 
           if (isStock && L.colCost && (costCell === '' || costCell === null)) {
-            var r = index + 2;
-            var tickerPrefix = (cat === 'NTD Stock' || cat === 'NTD Preferred') ? '"TPE:' + tick + '"' : '"' + tick + '"';
+            var tickerPrefix = isTwStockCategory_(cat) ? '"TPE:' + tick + '"' : '"' + tick + '"';
             portfolioSheet.getRange(r, L.colCost).setFormula('=INDEX(GOOGLEFINANCE(' + tickerPrefix + ',"price",DATE(2025,1,1)),2,2)');
             costCell = 0;
+          }
+
+          if (isTwStockCategory_(cat) && L.colName && !String(disp || '').trim()) {
+            disp = lookupTwStockName_(tick);
+            if (disp) portfolioSheet.getRange(r, L.colName).setValue(disp);
           }
 
           return {
@@ -416,6 +513,7 @@ function doPost(e) {
   
   const spreadsheet = SpreadsheetApp.openById(SPREADSHEET_ID_);
   ensureFxSheet_(spreadsheet);
+  ensurePortfolioNameColumn_(spreadsheet.getSheetByName('Portfolio'));
 
   // ===== INIT PORTFOLIO: One-time bulk load with GOOGLEFINANCE formulas =====
   if (requestData.action === 'init_portfolio') {
@@ -497,33 +595,75 @@ function doPost(e) {
     })).setMimeType(ContentService.MimeType.JSON);
   }
   
-  // ===== ADD LOAN: Append Loans sheet + sync Portfolio balance from amortization =====
+  // ===== ADD LOAN: Append Loans sheet + sync Portfolio balance (amortized, or stored balance for pledge) =====
   if (requestData.action === 'add_loan') {
-    const loanName = requestData.loanName || requestData.portfolioTicker || 'Loan';
-    const portfolioTicker = requestData.portfolioTicker || loanName;
+    const loanName = String(requestData.loanName || requestData.portfolioTicker || '').trim();
+    const portfolioTicker = String(requestData.portfolioTicker || loanName).trim();
+    const isPledge = requestData.loanType === 'Pledge';
     const principalNtd = Number(requestData.principalNtd);
-    const annualRatePct = Number(requestData.annualRatePct);
+    const annualRatePct = Number(requestData.annualRatePct) || 0;
     const termMonths = Math.floor(Number(requestData.termMonths));
     const startDate = requestData.startDate ? new Date(requestData.startDate) : new Date();
     const monthlyPaymentNtd = requestData.monthlyPaymentNtd !== undefined && requestData.monthlyPaymentNtd !== ''
       ? Number(requestData.monthlyPaymentNtd) : '';
     const notes = requestData.notes || '';
 
-    if (!portfolioTicker || !principalNtd || principalNtd <= 0 || !termMonths || termMonths <= 0) {
-      return ContentService.createTextOutput(JSON.stringify({
+    const validAmount = isPledge ? principalNtd >= 0 : principalNtd > 0;
+    if (!portfolioTicker || !validAmount || (!isPledge && !(termMonths > 0))) {
+      return jsonOut_({
         status: 'error',
-        message: 'Invalid loan: need portfolioTicker, positive principalNtd, and termMonths'
-      })).setMimeType(ContentService.MimeType.JSON);
+        message: isPledge
+          ? 'Invalid loan: need a name and a non-negative amount'
+          : 'Invalid loan: need a name, positive amount, and period'
+      });
     }
 
     const sh = ensureLoansSheet_(spreadsheet);
-    sh.appendRow([loanName, portfolioTicker, principalNtd, annualRatePct, termMonths, startDate, monthlyPaymentNtd, notes]);
+    const duplicate = readLoanRows_(sh).some(function (r) { return String(r[1]).trim() === portfolioTicker; });
+    if (duplicate) {
+      return jsonOut_({ status: 'error', message: 'A loan named "' + portfolioTicker + '" already exists' });
+    }
+    sh.appendRow(isPledge
+      ? [loanName || portfolioTicker, portfolioTicker, principalNtd, annualRatePct, '', '', '', notes, 'Pledge']
+      : [loanName || portfolioTicker, portfolioTicker, principalNtd, annualRatePct, termMonths, startDate, monthlyPaymentNtd, notes, 'Installment']);
     syncLoansToPortfolio_(spreadsheet);
 
-    return ContentService.createTextOutput(JSON.stringify({
-      status: 'success',
-      message: 'Loan added and portfolio balance updated'
-    })).setMimeType(ContentService.MimeType.JSON);
+    return jsonOut_({ status: 'success', message: 'Loan added and portfolio balance updated' });
+  }
+
+  // ===== ADJUST LOAN: borrow / repay / set balance on a pledge (股票質押) loan =====
+  if (requestData.action === 'adjust_loan') {
+    const ticker = String(requestData.portfolioTicker || '').trim();
+    const mode = requestData.mode;
+    const amount = Number(requestData.amountNtd);
+    if (!ticker || !(amount >= 0) || ['borrow', 'repay', 'set'].indexOf(mode) < 0) {
+      return jsonOut_({ status: 'error', message: 'Need portfolioTicker, mode (borrow/repay/set), and a non-negative amountNtd' });
+    }
+
+    const sh = ensureLoansSheet_(spreadsheet);
+    const rows = readLoanRows_(sh);
+    let idx = -1;
+    for (let i = 0; i < rows.length; i++) {
+      if (String(rows[i][1]).trim() === ticker) { idx = i; break; }
+    }
+    if (idx < 0) return jsonOut_({ status: 'error', message: 'Loan "' + ticker + '" not found' });
+    if (!isPledgeLoan_(rows[idx])) {
+      return jsonOut_({ status: 'error', message: 'Only stock-pledge loans can be adjusted; installment balances follow their schedule' });
+    }
+
+    const oldBal = Number(rows[idx][2]) || 0;
+    const target = mode === 'set' ? amount : mode === 'borrow' ? oldBal + amount : oldBal - amount;
+    const newBal = Math.max(0, Math.round(target));
+    sh.getRange(idx + 2, 3).setValue(newBal);
+
+    let txSheet = spreadsheet.getSheetByName('Transactions');
+    if (!txSheet) txSheet = spreadsheet.insertSheet('Transactions');
+    ensureTransactionsSchema_(txSheet);
+    const txType = mode === 'borrow' ? 'Borrow' : mode === 'repay' ? 'Repay' : 'SetBalance';
+    txSheet.appendRow([nextTxId_(txSheet), new Date(), 'Loan', ticker, newBal - oldBal, txType, 0]);
+
+    syncLoansToPortfolio_(spreadsheet);
+    return jsonOut_({ status: 'success', portfolioTicker: ticker, remainingNtd: newBal });
   }
 
   // ===== UPDATE CASH: Update a specific cash/preferred/debt account amount =====
@@ -576,7 +716,8 @@ function doPost(e) {
   
   // ===== UPDATE LEDGER: Add stock / adjust quantity; log transaction with ID & unit price =====
   if (requestData.action === 'update_ledger') {
-    const { category, ticker, qty, date, type, price, displayName } = requestData;
+    const { category, qty, date, type, price, displayName } = requestData;
+    const ticker = normalizeTicker_(category, requestData.ticker);
     const mathQty = (type === 'Sell') ? -Math.abs(Number(qty)) : Number(qty);
     const unitPrice = Number(price) || 0;
     const nameTrim = displayName != null ? String(displayName).trim() : '';
@@ -601,7 +742,7 @@ function doPost(e) {
     if (lastRow >= 2) {
       const data = sheet.getRange(2, 1, lastRow, L.readWidth).getValues();
       for (let i = 0; i < data.length; i++) {
-        if (data[i][L.colTick - 1] === ticker && data[i][L.colCat - 1] === category) {
+        if (data[i][L.colCat - 1] === category && normalizeTicker_(category, data[i][L.colTick - 1]) === ticker) {
           foundRow = i + 2;
           oldQty = Number(data[i][L.colQty - 1]) || 0;
           newQty = oldQty + mathQty;
@@ -641,10 +782,11 @@ function doPost(e) {
     } else {
       const newRow = lastRow < 2 ? 2 : lastRow + 1;
       sheet.getRange(newRow, L.colCat).setValue(category);
-      sheet.getRange(newRow, L.colTick).setValue(ticker);
+      sheet.getRange(newRow, L.colTick).setNumberFormat('@').setValue(ticker);
       if (L.colName) {
-        var isStockRow = category === 'USD Stock' || category === 'NTD Stock' || category === 'NTD Preferred';
-        sheet.getRange(newRow, L.colName).setValue(isStockRow && nameTrim ? nameTrim : '');
+        var isStockRow = category === 'USD Stock' || isTwStockCategory_(category);
+        var newName = isStockRow ? (nameTrim || (isTwStockCategory_(category) ? lookupTwStockName_(ticker) : '')) : '';
+        sheet.getRange(newRow, L.colName).setValue(newName);
       }
 
       if (category === 'USD Stock') {
